@@ -159,13 +159,18 @@ final class VidaaLink: @unchecked Sendable {
 
     func subscribe(_ topics: [String]) async throws {
         for topic in topics {
-            lock.lock(); let id = nextID; nextID &+= 1; lock.unlock()
-            try await write(MQTT.subscribe(topic, id: id))
+            try await write(MQTT.subscribe(topic, id: takeID()))
         }
     }
 
     func publish(_ topic: String, _ payload: String = "") async throws {
         try await write(MQTT.publish(topic, payload))
+    }
+
+    private func takeID() -> UInt16 {
+        lock.lock(); defer { lock.unlock() }
+        let id = nextID; nextID &+= 1
+        return id
     }
 
     func close(_ error: Error = TVError.unreachable("connection closed")) {
@@ -226,20 +231,25 @@ final class VidaaLink: @unchecked Sendable {
     func take(timeout: TimeInterval, _ match: (String) -> Bool) async throws -> (String, Data) {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
-            lock.lock()
-            if let i = inbox.firstIndex(where: { match($0.0) }) {
-                let item = inbox.remove(at: i)
-                lock.unlock()
-                return item
+            switch poll(match) {
+            case .found(let item): return item
+            case .failed(let e): throw e
+            case .wait(let gate):
+                let left = deadline.timeIntervalSinceNow
+                if left <= 0 { throw TVError.timeout }
+                try await gate.wait(timeout: left)
             }
-            if let e = closedError { lock.unlock(); throw e }
-            let gate = Gate<Void>()
-            waiter = gate
-            lock.unlock()
-            let left = deadline.timeIntervalSinceNow
-            if left <= 0 { throw TVError.timeout }
-            try await gate.wait(timeout: left)
         }
+    }
+
+    private enum Poll { case found((String, Data)), failed(Error), wait(Gate<Void>) }
+    private func poll(_ match: (String) -> Bool) -> Poll {
+        lock.lock(); defer { lock.unlock() }
+        if let i = inbox.firstIndex(where: { match($0.0) }) { return .found(inbox.remove(at: i)) }
+        if let e = closedError { return .failed(e) }
+        let gate = Gate<Void>()
+        waiter = gate
+        return .wait(gate)
     }
 }
 
