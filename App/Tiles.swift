@@ -16,7 +16,8 @@ struct SettingsView: View {
         .init("Roku",.roku,Palette.violet),.init("LG",.lg,Color(red:0.67,green:0,blue:0.23)),
         .init("Samsung",.samsung,Color(red:0.02,green:0.40,blue:0.87)),.init("Android TV",.androidTV,Color(red:0.32,green:0.60,blue:0.20)),
         .init("Fire TV",.fireTV,Color(red:0.91,green:0.30,blue:0.02)),.init("Hisense",nil,Color(red:0.0,green:0.60,blue:0.61)),
-        .init("Sony",.sony,.white),.init("Vizio",.vizio,.white),.init("Philips",.philips,Color(red:0.03,green:0.26,blue:0.60))
+        .init("Sony",.sony,.white),.init("Vizio",.vizio,.white),.init("Philips",.philips,Color(red:0.03,green:0.26,blue:0.60)),
+        .init("Panasonic",.panasonic,Color(red:0.0,green:0.20,blue:0.55)),.init("Kodi",.kodi,Color(red:0.07,green:0.55,blue:0.78))
     ]
     var body: some View {
         ScrollView { controls }

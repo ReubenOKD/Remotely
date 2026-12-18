@@ -3,7 +3,7 @@ import Security
 import CryptoKit
 
 enum TVBrand: String, Codable, CaseIterable, Identifiable {
-    case samsung, lg, roku, androidTV, fireTV, vizio, sony, philips, vidaa, renderer, assistant
+    case samsung, lg, roku, androidTV, fireTV, vizio, sony, philips, vidaa, panasonic, kodi, renderer, assistant
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -16,6 +16,8 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable {
         case .sony: return "Sony · BRAVIA IP"
         case .philips: return "Philips · jointSPACE"
         case .vidaa: return "Hisense · VIDAA"
+        case .panasonic: return "Panasonic · VIERA"
+        case .kodi: return "Kodi · media centre"
         case .renderer: return "DLNA · media controls"
         case .assistant: return "Home Assistant · VIDAA & more"
         }
@@ -31,12 +33,14 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable {
         case .sony: return "In BRAVIA IP Control choose Pre-Shared Key authentication and enter the same key here. For Sony Google TV you can also use Android / Google TV."
         case .philips: return "For TVs offering the local jointSPACE HTTP API on port 1925. For paired Android models choose Android / Google TV instead."
         case .vidaa: return "For Hisense TVs running VIDAA. Turn the TV on, tap Pair and type the four digit code it shows. Older sets with no code connect straight away."
+        case .panasonic: return "For Panasonic VIERA TVs from about 2011 to 2017. On the TV open Menu › Network › TV Remote App Settings and turn on TV Remote and Powered On by Apps. Newer PIN-encrypted models are not supported yet."
+        case .kodi: return "Kodi on any device. In Kodi go to Settings › Services › Control and allow remote control via HTTP (port 8080), then enter that device's IP address."
         case .renderer: return "For compatible Hisense VIDAA and other DLNA TVs. Enable content sharing or media renderer. Offers playback and audio where exposed. For navigation on VIDAA use an existing Home Assistant integration."
         case .assistant: return "Enter the local Home Assistant server address and an existing remote entity, such as remote.lounge. For Hisense VIDAA first pair the TV in Home Assistant. Use a dedicated access token. HTTPS requires a trusted server certificate."
         }
     }
     var needsPIN: Bool { [.androidTV, .fireTV, .vizio, .vidaa].contains(self) }
-    var keyboard: Bool { [.lg, .roku, .androidTV, .samsung, .vizio, .fireTV].contains(self) }
+    var keyboard: Bool { [.lg, .roku, .androidTV, .samsung, .vizio, .fireTV, .kodi].contains(self) }
     func supports(_ key: RemoteKey) -> Bool {
         switch self {
         case .roku: return key.roku != nil
@@ -44,6 +48,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable {
         case .vizio: return key.vizio != nil || key.digit != nil
         case .renderer: return [.play,.pause,.volumeUp,.volumeDown,.mute].contains(key)
         case .philips: return key.philips != nil
+        case .kodi: return [.up,.down,.left,.right,.ok,.back,.home,.menu,.info,.volumeUp,.volumeDown,.mute,.play,.pause,.rewind,.fastForward,.exit,.power].contains(key)
         default: return true
         }
     }

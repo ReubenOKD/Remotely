@@ -59,6 +59,8 @@ enum TVClientFactory {
         case .fireTV, .vizio, .sony, .philips, .assistant: return NetworkClient(device: device)
         case .renderer: return RendererClient(device: device)
         case .vidaa: return VidaaClient(device: device)
+        case .panasonic: return PanasonicClient(device: device)
+        case .kodi: return KodiClient(device: device)
         case .roku: return RokuClient(device: device)
         case .samsung: return SamsungClient(device: device)
         case .lg: return LGClient(device: device)
