@@ -1,0 +1,76 @@
+name: Remotely
+options:
+  bundleIdPrefix: com.reuben
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+targets:
+  Remotely:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+      - Resources
+    dependencies:
+      - target: RemoteWidget
+        embed: true
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Remotely
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSLocalNetworkUsageDescription: Remotely finds and controls the TVs on your Wi-Fi network.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    entitlements:
+      path: App/Remotely.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.reuben.remotely]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.reuben.remotely
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+  RemoteWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widget
+      - Shared
+      - Resources
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Remotely Widget
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    entitlements:
+      path: Widget/RemoteWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.reuben.remotely]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.reuben.remotely.widget
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+schemes:
+  Remotely:
+    build:
+      targets:
+        Remotely: all
+        RemoteWidget: all
+    run:
+      config: Debug
+    archive:
+      config: Release
