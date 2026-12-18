@@ -48,6 +48,20 @@ enum PairingIdentity {
         guard let sig = SecKeyCreateSignature(key,.rsaSignatureMessagePKCS1v15SHA256,Data(message) as CFData,nil) as Data? else { return nil }
         let certificate = seq(message + algorithm(11) + der(3,[0] + sig))
         guard let parsed = SecCertificateCreateWithData(nil,Data(certificate) as CFData) else { return nil }
-        return SecIdentityCreate(nil,parsed,key)
+        // iOS has no SecIdentityCreate: put key and certificate in the keychain and let it pair them.
+        let tag = Data("remotely.atv.identity".utf8)
+        let label = "RemotelyATV"
+        for cls in [kSecClassCertificate, kSecClassKey] {
+            SecItemDelete([kSecClass as String: cls, kSecAttrLabel as String: label] as CFDictionary)
+        }
+        guard SecItemAdd([kSecClass as String: kSecClassKey, kSecValueRef as String: key,
+                          kSecAttrLabel as String: label, kSecAttrApplicationTag as String: tag] as CFDictionary, nil) == errSecSuccess,
+              SecItemAdd([kSecClass as String: kSecClassCertificate, kSecValueRef as String: parsed,
+                          kSecAttrLabel as String: label] as CFDictionary, nil) == errSecSuccess else { return nil }
+        var found: CFTypeRef?
+        let q: [String: Any] = [kSecClass as String: kSecClassIdentity, kSecAttrLabel as String: label,
+                                kSecReturnRef as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        guard SecItemCopyMatching(q as CFDictionary, &found) == errSecSuccess, let ref = found else { return nil }
+        return (ref as! SecIdentity)
     }
 }
