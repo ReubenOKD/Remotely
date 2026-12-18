@@ -234,7 +234,7 @@ struct PairView: View {
     private func start() async {
         pairing?.cancel()
         entry = ""; failure = nil; working = true
-        let client: PINSession = android ? AndroidTVPairing(host:device.host) : CodePairing(device)
+        let client: PINSession = android ? AndroidTVPairing(host:device.host) : device.brand == .vidaa ? VidaaPairing(device) : CodePairing(device)
         pairing = client
         do { try await client.start(); working = false; focused = true }
         catch { failure = error.localizedDescription }

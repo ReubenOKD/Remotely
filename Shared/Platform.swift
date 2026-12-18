@@ -15,7 +15,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable {
         case .vizio: return "Vizio · SmartCast"
         case .sony: return "Sony · BRAVIA IP"
         case .philips: return "Philips · jointSPACE"
-        case .vidaa: return "Hisense · VIDAA (legacy)"
+        case .vidaa: return "Hisense · VIDAA"
         case .renderer: return "DLNA · media controls"
         case .assistant: return "Home Assistant · VIDAA & more"
         }
@@ -30,12 +30,12 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable {
         case .vizio: return "Turn the TV on and enter the four digits shown by SmartCast. Enable Quick Start for standby control."
         case .sony: return "In BRAVIA IP Control choose Pre-Shared Key authentication and enter the same key here. For Sony Google TV you can also use Android / Google TV."
         case .philips: return "For TVs offering the local jointSPACE HTTP API on port 1925. For paired Android models choose Android / Google TV instead."
-        case .vidaa: return "For older VIDAA TVs with unencrypted local remote control and no PIN. Only use on your trusted Wi-Fi. If your TV requests a PIN, use the Home Assistant option, or DLNA for media."
+        case .vidaa: return "For Hisense TVs running VIDAA. Turn the TV on, tap Pair and type the four digit code it shows. Older sets with no code connect straight away."
         case .renderer: return "For compatible Hisense VIDAA and other DLNA TVs. Enable content sharing or media renderer. Offers playback and audio where exposed. For navigation on VIDAA use an existing Home Assistant integration."
         case .assistant: return "Enter the local Home Assistant server address and an existing remote entity, such as remote.lounge. For Hisense VIDAA first pair the TV in Home Assistant. Use a dedicated access token. HTTPS requires a trusted server certificate."
         }
     }
-    var needsPIN: Bool { [.androidTV, .fireTV, .vizio].contains(self) }
+    var needsPIN: Bool { [.androidTV, .fireTV, .vizio, .vidaa].contains(self) }
     var keyboard: Bool { [.lg, .roku, .androidTV, .samsung, .vizio, .fireTV].contains(self) }
     func supports(_ key: RemoteKey) -> Bool {
         switch self {

@@ -121,7 +121,7 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             if info.contains("vizio") { return .vizio }
             if info.contains("android tv") || info.contains("google tv") { return .androidTV }
             if info.contains("bravia") { return .sony }
-            if info.contains("hisense") || info.contains("vidaa") { return .renderer }
+            if info.contains("hisense") || info.contains("vidaa") { return .vidaa }
             return nil
         }
     }
