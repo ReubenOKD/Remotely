@@ -281,7 +281,7 @@ final class VidaaPairing: PINSession {
     private var legacy = false
     init(_ device: TVDevice) { self.device = device }
     static let needsCertificate = TVError.needsSetup(
-        "This TV only accepts the VIDAA app's certificate. Tap Import certificate, choose vidaa_client.pem and vidaa_client.key, then try again.")
+        "This TV needs the VIDAA certificate, which Remotely downloads automatically. Check the iPhone is online and tap Get another code, or tap Import certificate.")
 
     /// VIDAA replies are JSON, sometimes wrapped in a JSON string.
     static func object(_ data: Data) -> JSON? {
@@ -293,6 +293,8 @@ final class VidaaPairing: PINSession {
     func start() async throws {
         Vault.clear("tls-" + device.id)
         let uuid = VidaaCrypto.randomUUID()
+        // Newer TVs need the VIDAA client certificate; fetch it automatically the first time.
+        if VidaaIdentity.identity() == nil { try? await VidaaIdentity.fetch() }
         let hasIdentity = VidaaIdentity.identity() != nil
         let detected = await VidaaCrypto.detectProtocol(host: device.host)
         let first = VidaaCrypto.method(forProtocol: detected)

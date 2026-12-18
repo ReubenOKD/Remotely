@@ -1,5 +1,7 @@
 import Foundation
 import Security
+import CryptoKit
+import Compression
 
 /// Newer Hisense VIDAA TVs (e.g. U6K, transport protocol 3290+) refuse the MQTT TLS
 /// handshake unless the phone presents the VIDAA app's client certificate
@@ -63,6 +65,60 @@ enum VidaaIdentity {
     static func remove() {
         SecItemDelete(scoped([kSecClass as String: kSecClassCertificate, kSecAttrLabel as String: label]) as CFDictionary)
         SecItemDelete(scoped([kSecClass as String: kSecClassKey, kSecAttrApplicationTag as String: tag]) as CFDictionary)
+    }
+
+    // The same certificate every VIDAA remote app ships. Rather than keep it in this
+    // public repo, it is taken from the published vidaa-control 1.1.0 wheel on PyPI,
+    // and only if the download matches this exact SHA-256.
+    static let wheelURL = URL(string: "https://files.pythonhosted.org/packages/65/e6/1e550b27425fc031ddc089fd61b7f8e70a4bc61c1f2876efd551e2213efe/vidaa_control-1.1.0-py3-none-any.whl")!
+    static let wheelSHA256 = "4b54659e400a6509965bc928519750efa8849683d7c0d1f4d9b291a22a11c1e1"
+
+    /// Downloads the wheel once, verifies it and installs the certificate. No user step.
+    static func fetch() async throws {
+        var request = URLRequest(url: wheelURL)
+        request.timeoutInterval = 20
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw TVError.badResponse("certificate download failed") }
+        try install(wheel: data)
+    }
+
+    static func install(wheel data: Data) throws {
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard digest == wheelSHA256 else { throw TVError.badResponse("certificate package did not match") }
+        guard let key = unzip(data, "vidaa/certs/vidaa_client.key"),
+              let cert = unzip(data, "vidaa/certs/vidaa_client.pem") else { throw Failure.noCertificate }
+        try install(pem: String(decoding: key, as: UTF8.self) + "\n" + String(decoding: cert, as: UTF8.self))
+    }
+
+    /// Minimal zip reader: finds one entry through the central directory (stored or deflate).
+    static func unzip(_ zip: Data, _ name: String) -> Data? {
+        let b = [UInt8](zip)
+        func u16(_ i: Int) -> Int { i + 2 <= b.count ? Int(b[i]) | Int(b[i + 1]) << 8 : 0 }
+        func u32(_ i: Int) -> Int { u16(i) | u16(i + 2) << 16 }
+        guard b.count > 22 else { return nil }
+        var eocd = b.count - 22
+        while eocd >= max(0, b.count - 65_557) && u32(eocd) != 0x0605_4b50 { eocd -= 1 }
+        guard eocd >= 0, u32(eocd) == 0x0605_4b50 else { return nil }
+        var p = u32(eocd + 16)
+        for _ in 0..<u16(eocd + 10) {
+            guard p + 46 <= b.count, u32(p) == 0x0201_4b50 else { return nil }
+            let method = u16(p + 10), packed = u32(p + 20), size = u32(p + 24)
+            let n = u16(p + 28), extra = u16(p + 30), comment = u16(p + 32), local = u32(p + 42)
+            guard p + 46 + n <= b.count else { return nil }
+            if String(decoding: b[(p + 46)..<(p + 46 + n)], as: UTF8.self) == name {
+                guard local + 30 <= b.count, u32(local) == 0x0403_4b50 else { return nil }
+                let start = local + 30 + u16(local + 26) + u16(local + 28)
+                guard start + packed <= b.count, size <= 1_000_000 else { return nil }
+                let body = Array(b[start..<(start + packed)])
+                if method == 0 { return Data(body) }
+                guard method == 8 else { return nil }
+                var out = [UInt8](repeating: 0, count: size)
+                let written = compression_decode_buffer(&out, size, body, body.count, nil, COMPRESSION_ZLIB)
+                return written == size ? Data(out) : nil
+            }
+            p += 46 + n + extra + comment
+        }
+        return nil
     }
 
     /// Accepts the text of the certificate and key files (either order, one or two files).
