@@ -17,6 +17,7 @@ enum TVError: LocalizedError {
     case pairingDenied
     case unsupported(String)
     case badResponse(String)
+    case needsSetup(String)
 
     var errorDescription: String? {
         switch self {
@@ -25,6 +26,7 @@ enum TVError: LocalizedError {
         case .pairingDenied: return "Pairing was declined or the code was wrong."
         case .unsupported(let s): return "\(s) isn't supported on this TV."
         case .badResponse(let s): return "Unexpected reply from the TV: \(s)"
+        case .needsSetup(let s): return s
         }
     }
 }

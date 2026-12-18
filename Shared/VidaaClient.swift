@@ -125,7 +125,13 @@ final class VidaaLink: @unchecked Sendable {
                 let cert = (SecTrustCopyCertificateChain(ref) as? [SecCertificate])?.first
                 done(cert.map { Vault.check($0, for: device) } ?? false)
             }, .global())
-            params = NWParameters(tls: options, tcp: NWProtocolTCP.Options())
+            // Newer TVs demand the VIDAA app's client certificate (mutual TLS).
+            if let identity = VidaaIdentity.identity(), let local = sec_identity_create(identity) {
+                sec_protocol_options_set_local_identity(options.securityProtocolOptions, local)
+            }
+            let tcp = NWProtocolTCP.Options()
+            tcp.connectionTimeout = 6
+            params = NWParameters(tls: options, tcp: tcp)
         } else {
             params = .tcp
         }
@@ -274,10 +280,20 @@ final class VidaaPairing: PINSession {
     private var token: VidaaToken?
     private var legacy = false
     init(_ device: TVDevice) { self.device = device }
+    static let needsCertificate = TVError.needsSetup(
+        "This TV only accepts the VIDAA app's certificate. Tap Import certificate, choose vidaa_client.pem and vidaa_client.key, then try again.")
+
+    /// VIDAA replies are JSON, sometimes wrapped in a JSON string.
+    static func object(_ data: Data) -> JSON? {
+        let any = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+        if let text = any as? String, let inner = text.data(using: .utf8) { return object(inner) }
+        return any as? JSON
+    }
 
     func start() async throws {
         Vault.clear("tls-" + device.id)
         let uuid = VidaaCrypto.randomUUID()
+        let hasIdentity = VidaaIdentity.identity() != nil
         let detected = await VidaaCrypto.detectProtocol(host: device.host)
         let first = VidaaCrypto.method(forProtocol: detected)
         let methods = [first] + VidaaCrypto.Method.allCases.filter { $0 != first }
@@ -303,6 +319,7 @@ final class VidaaPairing: PINSession {
             legacy = true
             return
         } catch { plain.close() }
+        if !hasIdentity { throw VidaaPairing.needsCertificate }
         throw last
     }
 
@@ -314,13 +331,22 @@ final class VidaaPairing: PINSession {
         guard let link, var saved = token, let pin = Int(code) else { throw TVError.pairingDenied }
         let id = saved.client
         try await link.publish(VidaaTopic.tv("ui_service", id, "actions/authenticationcode"), VidaaTopic.json(["authNum": pin]))
-        let (_, reply) = try await link.take(timeout: 10) { $0.contains("authentication") }
-        let ok = ((try? JSONSerialization.jsonObject(with: reply)) as? JSON)?["result"] as? Int
-        guard ok == 1 else { throw TVError.pairingDenied }
+        // Skip notices such as {"statetype":"authenticationcode"}; wait for the PIN result.
+        let deadline = Date().addingTimeInterval(10)
+        while true {
+            let left = deadline.timeIntervalSinceNow
+            guard left > 0 else { throw TVError.timeout }
+            let (_, reply) = try await link.take(timeout: left) {
+                $0.hasSuffix("/data/authentication") || $0.hasSuffix("/data/authenticationcode")
+            }
+            guard let result = Self.object(reply)?["result"] else { continue }
+            guard (result as? Int) == 1 || (result as? String) == "1" else { throw TVError.pairingDenied }
+            break
+        }
         try await link.publish(VidaaTopic.tv("platform_service", id, "data/gettoken"), VidaaTopic.json(["refreshtoken": ""]))
         try? await link.publish(VidaaTopic.tv("ui_service", id, "actions/authenticationcodeclose"), "")
         let (_, tokenReply) = try await link.take(timeout: 10) { $0.contains("tokenissuance") }
-        guard let object = (try? JSONSerialization.jsonObject(with: tokenReply)) as? JSON,
+        guard let object = Self.object(tokenReply),
               let access = object["accesstoken"] as? String, !access.isEmpty else { throw TVError.pairingDenied }
         saved.access = access
         saved.refresh = object["refreshtoken"] as? String
@@ -356,7 +382,7 @@ final class VidaaClient: TVClient {
             try await second.publish(VidaaTopic.tv("platform_service", token.client, "data/gettoken"),
                                      VidaaTopic.json(["refreshtoken": refresh]))
             let (_, reply) = try await second.take(timeout: 8) { $0.contains("tokenissuance") }
-            guard let object = (try? JSONSerialization.jsonObject(with: reply)) as? JSON,
+            guard let object = VidaaPairing.object(reply),
                   let access = object["accesstoken"] as? String, !access.isEmpty else { second.close(); throw TVError.pairingDenied }
             token.access = access
             token.refresh = (object["refreshtoken"] as? String) ?? refresh
