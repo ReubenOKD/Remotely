@@ -13,6 +13,20 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      # Hisense VIDAA TVs need the VIDAA app's client certificate. It is never committed;
+      # if the VIDAA_CLIENT_PEM secret (certificate + key PEM text) exists it is built in,
+      # otherwise the app asks to import it when pairing.
+      - name: Add VIDAA client certificate (optional)
+        env:
+          VIDAA_CLIENT_PEM: ${{ secrets.VIDAA_CLIENT_PEM }}
+        run: |
+          if [ -n "$VIDAA_CLIENT_PEM" ]; then
+            printf '%s\n' "$VIDAA_CLIENT_PEM" > Resources/vidaa_client.pem
+            echo "VIDAA certificate added from secret"
+          else
+            echo "No VIDAA_CLIENT_PEM secret: the app will offer Import certificate"
+          fi
+
       - name: Generate Xcode project
         run: xcodegen generate
 
