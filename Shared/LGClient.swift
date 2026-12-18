@@ -6,8 +6,8 @@ final class LGClient: TVClient {
     let device: TVDevice
     var supportsPointer: Bool { true }
 
-    private let delegate = TrustAllDelegate()
-    private lazy var session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+    private lazy var session = TVSessionDelegate.session(device)
+    deinit { session.invalidateAndCancel() }
     private var task: URLSessionWebSocketTask?
     private var inputTask: URLSessionWebSocketTask?
     private var clientKey: String?
@@ -32,6 +32,7 @@ final class LGClient: TVClient {
         closed = false
         var lastError: Error = TVError.unreachable(device.host)
         for urlString in ["wss://\(device.host):3001", "ws://\(device.host):3000"] {
+            if urlString.hasPrefix("ws:"), Vault.get("tls-" + device.id) != nil { break }
             guard let url = URL(string: urlString) else { continue }
             do {
                 try await open(url)
@@ -73,6 +74,7 @@ final class LGClient: TVClient {
 
     func disconnect() {
         closed = true
+        failAllPending()
         task?.cancel(with: .goingAway, reason: nil)
         inputTask?.cancel(with: .goingAway, reason: nil)
         task = nil
@@ -121,7 +123,10 @@ final class LGClient: TVClient {
                 firstGate.succeed(())
                 if let key = (obj["payload"] as? [String: Any])?["client-key"] as? String {
                     clientKey = key
-                    DeviceStore.saveToken(key, for: device)
+                    guard DeviceStore.saveToken(key, for: device) else {
+                        registerGate.fail(TVError.badResponse("could not save pairing key"))
+                        return
+                    }
                 }
                 registerGate.succeed(())
             case "error":
@@ -187,7 +192,7 @@ final class LGClient: TVClient {
     private func input(_ message: String) async throws {
         if inputTask == nil {
             let reply = try await request("com.webos.service.networkinput/getPointerInputSocket")
-            guard let path = reply["socketPath"] as? String, let url = URL(string: path) else {
+            guard let path = reply["socketPath"] as? String, let url = URL(string: path), url.host == device.host, ["ws","wss"].contains(url.scheme) else {
                 throw TVError.badResponse("no pointer socket")
             }
             let t = session.webSocketTask(with: url)
@@ -214,6 +219,8 @@ final class LGClient: TVClient {
             try await input("type:button\nname:\(name)\n\n")
         }
     }
+
+    func search() async throws { try await input("type:button\nname:SEARCH\n\n") }
 
     func sendText(_ text: String) async throws {
         try await request("com.webos.service.ime/insertText", ["text": text, "replace": 0])

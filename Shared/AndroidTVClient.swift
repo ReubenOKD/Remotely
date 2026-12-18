@@ -37,6 +37,7 @@ enum PB {
         while pos < data.count {
             let b = data[pos]
             pos += 1
+            if shift == 63 && b > 1 { return nil }
             result |= UInt64(b & 0x7F) << shift
             if b & 0x80 == 0 { return result }
             shift += 7
@@ -57,7 +58,7 @@ enum PB {
                 guard let v = readVarint(data, &pos) else { return out }
                 out[number, default: []].append(.varint(v))
             case 2:
-                guard let len = readVarint(data, &pos), pos + Int(len) <= data.count else { return out }
+                guard let len = readVarint(data, &pos), len <= UInt64(data.count - pos) else { return out }
                 out[number, default: []].append(.bytes(Array(data[pos..<pos + Int(len)])))
                 pos += Int(len)
             case 1: pos += 8
@@ -119,6 +120,7 @@ final class FramedConnection {
     }
 
     func open(timeout: TimeInterval = 8) async throws {
+        guard ATVIdentity.identity != nil else { throw TVError.badResponse("unable to create a private pairing key in Keychain") }
         let gate = Gate<Void>()
         connection.stateUpdateHandler = { state in
             switch state {
@@ -136,9 +138,7 @@ final class FramedConnection {
             if let e = error as? TVError { throw e }
             throw TVError.unreachable("connection")
         }
-        certLock.lock()
-        _serverCert = certBox.cert
-        certLock.unlock()
+        certLock.withLock { _serverCert = certBox.cert }
     }
 
     func close() { connection.cancel() }
@@ -148,11 +148,24 @@ final class FramedConnection {
         connection.send(content: Data(framed), completion: .contentProcessed { _ in })
     }
 
+    func write(_ message: [UInt8]) async throws {
+        let gate = Gate<Void>()
+        let data = Data(PB.varint(UInt64(message.count)) + message)
+        connection.send(content:data,completion:.contentProcessed { error in
+            if let error { gate.fail(error) } else { gate.succeed(()) }
+        })
+        try await gate.wait(timeout:4)
+    }
+
     /// Reads one complete message. `timeout == nil` waits forever (used by the long-lived reader).
     func readMessage(timeout: TimeInterval?) async throws -> [UInt8] {
         while true {
             var pos = 0
-            if let len = PB.readVarint(buffer, &pos), buffer.count >= pos + Int(len) {
+            let length = PB.readVarint(buffer, &pos)
+            if (length ?? 0) > 1_048_576 || (length == nil && pos >= 4) {
+                throw TVError.badResponse("invalid Android TV frame")
+            }
+            if let len = length, buffer.count >= pos + Int(len) {
                 let msg = Array(buffer[pos..<pos + Int(len)])
                 buffer.removeFirst(pos + Int(len))
                 return msg
@@ -171,18 +184,7 @@ final class FramedConnection {
 // MARK: - Certificates
 
 enum ATVIdentity {
-    /// The client certificate the TV pairs with, shipped inside the app as a PKCS#12 file.
-    static let identity: SecIdentity? = {
-        guard let url = Bundle.main.url(forResource: "atv_identity", withExtension: "p12"),
-              let data = try? Data(contentsOf: url) else { return nil }
-        var items: CFArray?
-        let status = SecPKCS12Import(data as CFData, [kSecImportExportPassphrase as String: "remotely"] as CFDictionary, &items)
-        guard status == errSecSuccess,
-              let arr = items as? [[String: Any]],
-              let first = arr.first,
-              let raw = first[kSecImportItemIdentity as String] else { return nil }
-        return (raw as! SecIdentity)
-    }()
+    static let identity = PairingIdentity.load()
 
     static var certificate: SecCertificate? {
         guard let id = identity else { return nil }
@@ -294,6 +296,8 @@ final class AndroidTVPairing {
 
         conn.send(base() + PB.field(40, bytes: PB.field(1, bytes: digest)))
         try await expect(41)
+        let d = TVDevice(name:"TV",brand:.androidTV,host:host)
+        guard Vault.check(serverCert, for:d) else { throw TVError.pairingDenied }
         conn.close()
     }
 
@@ -307,6 +311,7 @@ final class AndroidTVClient: TVClient {
     private var conn: FramedConnection?
     private var readerTask: Task<Void, Never>?
     private let stateLock = NSLock()
+    private var features: UInt64 = 622
     private var imeCounter = 0
     private var fieldCounter = 0
     private var hasTextField = false
@@ -317,6 +322,7 @@ final class AndroidTVClient: TVClient {
         let c = FramedConnection(host: device.host, port: 6466)
         conn = c
         try await c.open()
+        guard let cert = c.serverCertificate, Vault.check(cert, for: device) else { c.close(); throw TVError.pairingDenied }
 
         let ready = Gate<Void>()
         readerTask = Task { [weak self] in
@@ -326,6 +332,7 @@ final class AndroidTVClient: TVClient {
                     self?.handle(PB.parse(raw), connection: c, ready: ready)
                 }
             } catch {
+                c.close()
                 ready.fail(TVError.pairingDenied)
             }
         }
@@ -345,13 +352,12 @@ final class AndroidTVClient: TVClient {
 
     private func handle(_ m: [Int: [PB.Value]], connection c: FramedConnection, ready: Gate<Void>) {
         if let cfg = PB.bytes(m, 1) {
-            // Server offers its feature flags; we accept them all.
-            let features = PB.int(PB.parse(cfg), 1) ?? 622
+            features = (PB.int(PB.parse(cfg), 1) ?? 622) & 622
             let info = PB.field(3, varint: 1) + PB.field(4, string: "1") + PB.field(5, string: "atvremote") + PB.field(6, string: "1.0.0")
             c.send(PB.field(1, bytes: PB.field(1, varint: features) + PB.field(2, bytes: info)))
-        } else if let active = PB.bytes(m, 2) {
-            let features = PB.int(PB.parse(active), 1) ?? 622
+        } else if m[2] != nil {
             c.send(PB.field(2, bytes: PB.field(1, varint: features)))
+        } else if m[40] != nil {
             ready.succeed(())
         } else if let ping = PB.bytes(m, 8) {
             let val = PB.int(PB.parse(ping), 1) ?? 0
@@ -361,10 +367,15 @@ final class AndroidTVClient: TVClient {
             let p = PB.parse(inject)
             let appInfo = PB.bytes(p, 1).map(PB.parse) ?? [:]
             let field = PB.bytes(p, 2).map(PB.parse) ?? [:]
-            setIME(counter: Int(PB.int(appInfo, 1) ?? 0), field: Int(PB.int(field, 1) ?? 0))
+            setIME(counter: Int(clamping: PB.int(appInfo, 1) ?? 0), field: Int(clamping: PB.int(field, 1) ?? 0))
         } else if let show = PB.bytes(m, 22) {
             let status = PB.bytes(PB.parse(show), 2).map(PB.parse) ?? [:]
-            setIME(counter: nil, field: Int(PB.int(status, 1) ?? 0))
+            setIME(counter: nil, field: Int(clamping: PB.int(status, 1) ?? 0))
+        } else if let edit = PB.bytes(m, 21) {
+            let batch = PB.parse(edit)
+            let current = imeState()
+            setIME(counter: current.0 == 0 ? Int(clamping: PB.int(batch,1) ?? 0) : nil,
+                   field: current.1 == 0 ? Int(clamping: PB.int(batch,2) ?? 0) : current.1)
         } else if m[3] != nil {
             ready.fail(TVError.pairingDenied)
         }
@@ -383,39 +394,42 @@ final class AndroidTVClient: TVClient {
         return (imeCounter, fieldCounter, hasTextField)
     }
 
-    private func transmit(_ message: [UInt8]) throws {
+    private func transmit(_ message: [UInt8]) async throws {
         guard let conn else { throw TVError.unreachable(device.host) }
-        conn.send(message)
+        try await conn.write(message)
     }
 
-    private func sendKey(_ code: Int) throws {
+    private func sendKey(_ code: Int) async throws {
         let inject = PB.field(1, varint: UInt64(code)) + PB.field(2, varint: 3)   // SHORT press
-        try transmit(PB.field(10, bytes: inject))
+        try await transmit(PB.field(10, bytes: inject))
     }
 
     // MARK: TVClient
 
-    func send(_ key: RemoteKey) async throws { try sendKey(key.android) }
+    func send(_ key: RemoteKey) async throws { try await sendKey(key.android) }
 
     func sendText(_ text: String) async throws {
         let (counter, field, active) = imeState()
         if active {
-            let status = PB.field(1, varint: UInt64(text.count)) + PB.field(2, varint: UInt64(text.count)) + PB.field(3, string: text)
+            let status = PB.field(1, varint: UInt64(text.utf16.count)) + PB.field(2, varint: UInt64(text.utf16.count)) + PB.field(3, string: text)
             let edit = PB.field(1, varint: 1) + PB.field(2, bytes: status)
             let batch = PB.field(1, varint: UInt64(counter)) + PB.field(2, varint: UInt64(field)) + PB.field(3, bytes: edit)
-            try transmit(PB.field(21, bytes: batch))
+            try await transmit(PB.field(21, bytes: batch))
             return
         }
         // No text field reported: fall back to pressing letter keys.
+        guard text.lowercased().allSatisfy({Self.keyCode(for:$0) != nil}) else { throw TVError.unsupported("These characters without a focused TV keyboard") }
         for ch in text.lowercased() {
             if let code = Self.keyCode(for: ch) {
-                try sendKey(code)
+                try await sendKey(code)
                 try await Task.sleep(nanoseconds: 60_000_000)
             }
         }
     }
 
-    func backspace() async throws { try sendKey(67) }
+    func togglePlayback() async throws { try await sendKey(85) }
+    func search() async throws { try await sendKey(84) }
+    func backspace() async throws { try await sendKey(67) }
 
     private static func keyCode(for ch: Character) -> Int? {
         if let a = ch.asciiValue {
@@ -450,6 +464,6 @@ final class AndroidTVClient: TVClient {
     }
 
     func launch(_ app: TVApp) async throws {
-        try transmit(PB.field(90, bytes: PB.field(1, string: app.id)))
+        try await transmit(PB.field(90, bytes: PB.field(1, string: app.id)))
     }
 }

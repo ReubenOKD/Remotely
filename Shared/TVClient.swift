@@ -1,10 +1,14 @@
 import Foundation
+import Combine
 
 /// One connection to one TV. Every brand implements this.
 protocol TVClient: AnyObject {
     var device: TVDevice { get }
     /// True if the TV has a real pointer (touchpad moves a cursor). Otherwise swipes become arrow keys.
     var supportsPointer: Bool { get }
+    func togglePlayback() async throws
+    func search() async throws
+    func replay() async throws
 
     func connect() async throws
     func disconnect()
@@ -21,7 +25,10 @@ protocol TVClient: AnyObject {
 
 extension TVClient {
     var supportsPointer: Bool { false }
-    func moveCursor(dx: Int, dy: Int) async throws {}
+    func togglePlayback() async throws { try await send(.play) }
+    func search() async throws { throw TVError.unsupported("TV search") }
+    func replay() async throws { try await send(.rewind) }
+    func moveCursor(dx: Int, dy: Int) async throws { throw TVError.unsupported("Pointer") }
     func click() async throws { try await send(.ok) }
     func apps() async throws -> [TVApp] { [] }
     func launch(_ app: TVApp) async throws { throw TVError.unsupported("Launching apps") }
@@ -32,7 +39,11 @@ extension TVClient {
 
     /// Presses a numeric channel number then OK, for TVs without a channel list API.
     func enterNumber(_ digits: String) async throws {
+        guard (1...6).contains(digits.count), digits.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw TVError.badResponse("enter 1–6 digits")
+        }
         for ch in digits {
+            try Task.checkCancellation()
             if let key = RemoteKey.allCases.first(where: { $0.digit == ch }) {
                 try await send(key)
                 try await Task.sleep(nanoseconds: 150_000_000)
@@ -45,6 +56,9 @@ extension TVClient {
 enum TVClientFactory {
     static func make(for device: TVDevice) -> TVClient {
         switch device.brand {
+        case .fireTV, .vizio, .sony, .philips, .assistant: return NetworkClient(device: device)
+        case .renderer: return RendererClient(device: device)
+        case .vidaa: return VidaaClient(device: device)
         case .roku: return RokuClient(device: device)
         case .samsung: return SamsungClient(device: device)
         case .lg: return LGClient(device: device)
@@ -53,94 +67,212 @@ enum TVClientFactory {
     }
 }
 
-/// Keeps one live connection for the UI, reconnecting when needed.
+/// Only the current generation may update the remote. Commands are sent serially
+/// and a failed write is never replayed (the TV may have received it).
 @MainActor
 final class TVController: ObservableObject {
     enum State: Equatable { case idle, connecting, connected, failed(String) }
-
     @Published private(set) var state: State = .idle
     @Published private(set) var apps: [TVApp] = []
     @Published private(set) var channels: [TVChannel] = []
+    @Published private(set) var device: TVDevice?
+    @Published private(set) var listError: String?
+    @Published private(set) var loading = false
     @Published var toast: String?
+    @Published private(set) var paused = false
 
-    private(set) var device: TVDevice?
+    private let factory: (TVDevice) -> TVClient
     private var client: TVClient?
+    private var revision = 0
+    private var connection: Task<Void, Never>?
+    private var lists: Task<Void, Never>?
+    private var sender: Task<Void, Never>?
+    private var wake: Task<Void, Never>?
+    private typealias Operation = (TVClient) async throws -> Void
+    private var queue: [Operation] = []
+    private var pendingMovement = (x:0, y:0)
+    private var hasMovement = false
 
+    init(factory: @escaping (TVDevice) -> TVClient = TVClientFactory.make) { self.factory = factory }
     var supportsPointer: Bool { client?.supportsPointer ?? false }
 
-    func use(_ device: TVDevice?) async {
-        if device?.id == self.device?.id, state == .connected { return }
+    private func clearSession() {
+        revision += 1
+        connection?.cancel()
+        connection = nil
+        lists?.cancel()
+        lists = nil
+        sender?.cancel()
+        sender = nil
+        wake?.cancel()
+        wake = nil
         client?.disconnect()
         client = nil
+        queue.removeAll()
+        hasMovement = false
+        pendingMovement = (0,0)
+        loading = false
+        state = .idle
+    }
+    func suspend() { clearSession() }
+    func select(_ new: TVDevice?) {
+        clearSession()
         apps = []
         channels = []
-        guard let device else { self.device = nil; state = .idle; return }
-        // Re-read from disk so a token saved by an earlier pairing isn't lost.
-        let fresh = DeviceStore.loadDevices().first { $0.id == device.id } ?? device
-        self.device = fresh
-        await connect(fresh)
+        listError = nil
+        toast = nil
+        paused = false
+        device = new
+        if new != nil { start() }
     }
-
+    func use(_ new: TVDevice?) async {
+        if new?.id != device?.id || (state != .connected && state != .connecting) { select(new) }
+        await connection?.value
+    }
     func reconnect() async {
-        guard let d = DeviceStore.loadDevices().first(where: { $0.id == device?.id }) ?? device else { return }
-        client?.disconnect()
-        client = nil
-        await connect(d)
+        guard let device else { return }
+        select(DeviceStore.loadDevices().first { $0.id == device.id } ?? device)
+        await connection?.value
     }
 
-    private func connect(_ device: TVDevice) async {
+    private func start() {
+        guard let device, connection == nil else { return }
+        guard LocalAddress.valid(device.host) else { state = .failed("Choose a local Wi-Fi address."); return }
+        guard !device.brand.needsPIN || device.authorised else { state = .failed("Pair with this TV first."); return }
+        let current = revision
         state = .connecting
-        let c = TVClientFactory.make(for: device)
-        do {
-            try await c.connect()
-            client = c
-            state = .connected
-            Task { await self.loadLists() }
-        } catch {
-            c.disconnect()
-            state = .failed(error.localizedDescription)
+        let next = factory(device)
+        client = next
+        connection = Task {
+            do {
+                try Task.checkCancellation()
+                try await next.connect()
+                guard revision == current, !Task.isCancelled else { next.disconnect(); return }
+                state = .connected
+                connection = nil
+                refresh()
+                drain()
+            } catch {
+                next.disconnect()
+                guard revision == current else { return }
+                client = nil
+                connection = nil
+                queue.removeAll()
+                state = .failed(error.localizedDescription)
+            }
         }
     }
-
-    private func loadLists() async {
-        guard let client else { return }
-        apps = (try? await client.apps()) ?? []
-        channels = (try? await client.channels()) ?? []
+    func refresh() {
+        guard let client, state == .connected, !loading else { return }
+        let current = revision
+        loading = true
+        listError = nil
+        lists = Task {
+            do {
+                let result = try await client.apps()
+                guard revision == current else { return }
+                var ids = Set<String>()
+                apps = result.filter { ids.insert($0.id).inserted }
+            } catch {
+                guard revision == current else { return }
+                listError = error.localizedDescription
+            }
+            let result = (try? await client.channels()) ?? []
+            guard revision == current else { return }
+            var ids = Set<String>()
+            channels = result.filter { ids.insert($0.id).inserted }
+            loading = false
+        }
     }
 
     func press(_ key: RemoteKey) {
-        if key == .power, state != .connected, let mac = device?.mac {
-            WakeOnLAN.send(mac: mac, host: device?.host ?? "")
-            toast = "Waking the TV…"
-            Task {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                await self.reconnect()
+        if key == .power, state != .connected, let d = device, let mac = d.mac {
+            WakeOnLAN.send(mac:mac,host:d.host)
+            toast = "Wake request sent to \(d.name)"
+            wake?.cancel()
+            wake = Task {
+                do { try await Task.sleep(nanoseconds: 7_000_000_000) } catch { return }
+                if state != .connected, state != .connecting { await reconnect() }
             }
             return
         }
-        run { try await $0.send(key) }
+        if let brand = device?.brand, !brand.supports(key) { toast = TVError.unsupported(key.title).localizedDescription; return }
+        run(repeatingKey:[.volumeUp,.volumeDown,.channelUp,.channelDown,.up,.left,.right,.down].contains(key)) {
+            try await $0.send(key)
+        }
     }
-
     func type(_ text: String) { run { try await $0.sendText(text) } }
-    func backspace(_ count: Int = 1) { run { for _ in 0..<count { try await $0.backspace() } } }
-    func move(dx: Int, dy: Int) { run(quiet: true) { try await $0.moveCursor(dx: dx, dy: dy) } }
+    func backspace(_ count: Int = 1) {
+        run { client in
+            for _ in 0..<max(0,count) { try Task.checkCancellation(); try await client.backspace() }
+        }
+    }
+    func move(dx: Int, dy: Int) {
+        guard supportsPointer, state == .connected else { return }
+        pendingMovement.x += dx
+        pendingMovement.y += dy
+        guard !hasMovement, queue.count < 24 else { return }
+        hasMovement = true
+        run { [weak self] client in
+            guard let self else { return }
+            let delta = self.pendingMovement
+            self.pendingMovement = (0,0)
+            self.hasMovement = false
+            try await client.moveCursor(dx:delta.x, dy:delta.y)
+        }
+    }
     func click() { run { try await $0.click() } }
     func launch(_ app: TVApp) { run { try await $0.launch(app) } }
-    func tune(_ ch: TVChannel) { run { try await $0.tune(ch) } }
+    func tune(_ channel: TVChannel) { run { try await $0.tune(channel) } }
     func enterNumber(_ digits: String) { run { try await $0.enterNumber(digits) } }
-
-    private func run(quiet: Bool = false, _ op: @escaping (TVClient) async throws -> Void) {
-        Task {
-            if client == nil, let d = device { await connect(d) }
-            guard let client else { return }
-            do { try await op(client) } catch {
-                if quiet { return }
-                // One retry after reconnecting, since TVs drop idle sockets.
-                await reconnect()
-                if let retry = self.client {
-                    do { try await op(retry) } catch { toast = error.localizedDescription }
-                } else {
+    func replay() { run { try await $0.replay() } }
+    func search() { run { try await $0.search() } }
+    func togglePlayback() {
+        let current = revision
+        run { [weak self] client in
+            guard let self else { return }
+            switch client.device.brand {
+            case .roku,.samsung,.androidTV,.fireTV: try await client.togglePlayback()
+            default: try await client.send(self.paused ? .play : .pause)
+            }
+            if self.revision == current { self.paused.toggle() }
+        }
+    }
+    private func run(repeatingKey: Bool = false, _ operation: @escaping Operation) {
+        guard let d = device else { toast = "Select a TV first"; return }
+        guard state == .connected else {
+            if state == .connecting { toast = "Connecting to \(d.name)…"; return }
+            toast = "Reconnecting… Tap again once connected."
+            start()
+            return
+        }
+        if repeatingKey && queue.count >= 2 { return }
+        guard queue.count < 24 else { toast = "TV is busy. Wait a moment."; return }
+        queue.append(operation)
+        drain()
+    }
+    private func drain() {
+        guard sender == nil, !queue.isEmpty, state == .connected, let client else { return }
+        let current = revision
+        sender = Task {
+            defer { if revision == current { sender = nil } }
+            while revision == current, !Task.isCancelled, !queue.isEmpty {
+                let operation = queue.removeFirst()
+                do { try await operation(client) }
+                catch {
+                    guard revision == current else { return }
                     toast = error.localizedDescription
+                    if let problem = error as? TVError {
+                        switch problem {
+                        case .unsupported, .badResponse: continue
+                        case .pairingDenied: clearSession(); state = .failed(problem.localizedDescription); return
+                        default: break
+                        }
+                    }
+                    clearSession()
+                    state = .failed(error.localizedDescription)
+                    start()
+                    return
                 }
             }
         }
@@ -152,6 +284,7 @@ enum QuickSend {
     static func press(_ key: RemoteKey, device: TVDevice? = DeviceStore.loadSelected()) async throws {
         guard let device else { throw TVError.unreachable("no TV selected in the app") }
         let client = TVClientFactory.make(for: device)
+        defer { client.disconnect() }
         do {
             try await client.connect()
         } catch {
@@ -162,7 +295,6 @@ enum QuickSend {
             }
             throw error
         }
-        defer { client.disconnect() }
         try await client.send(key)
         // Give the socket a moment to flush before closing.
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -171,8 +303,8 @@ enum QuickSend {
     static func launch(appNamed name: String, device: TVDevice? = DeviceStore.loadSelected()) async throws {
         guard let device else { throw TVError.unreachable("no TV selected in the app") }
         let client = TVClientFactory.make(for: device)
-        try await client.connect()
         defer { client.disconnect() }
+        try await client.connect()
         let apps = try await client.apps()
         guard let app = apps.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) else {
             throw TVError.badResponse("No app named \(name)")

@@ -3,20 +3,22 @@ import Foundation
 /// Roku External Control Protocol: plain HTTP on port 8060, no pairing.
 final class RokuClient: TVClient {
     let device: TVDevice
-    init(device: TVDevice) { self.device = device }
+    init(device: TVDevice, session: URLSession = TVSessionDelegate.session()) { self.device = device; self.session = session }
 
-    private func url(_ path: String) -> URL {
-        URL(string: "http://\(device.host):8060/\(path)")!
+    private let session: URLSession
+    private func url(_ path: String) throws -> URL {
+        guard LocalAddress.valid(device.host), let url = URL(string: "http://\(device.host):8060/\(path)") else { throw TVError.badResponse("invalid Roku address") }
+        return url
     }
 
     @discardableResult
     private func call(_ method: String, _ path: String) async throws -> Data {
-        var req = URLRequest(url: url(path))
+        var req = URLRequest(url: try url(path))
         req.httpMethod = method
         req.timeoutInterval = 4
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            if let code = (resp as? HTTPURLResponse)?.statusCode, code >= 400 {
+            let (data, resp) = try await session.data(for: req)
+            if let code = (resp as? HTTPURLResponse)?.statusCode, !(200...299).contains(code) {
                 throw TVError.badResponse("HTTP \(code)")
             }
             return data
@@ -27,8 +29,13 @@ final class RokuClient: TVClient {
         }
     }
 
-    func connect() async throws { try await call("GET", "query/device-info") }
-    func disconnect() {}
+    func connect() async throws {
+        let data = try await call("GET", "query/device-info")
+        guard !MiniXML.parse(data, record: "device-info").isEmpty else { throw TVError.badResponse("no Roku device information") }
+    }
+    func replay() async throws { try await call("POST","keypress/InstantReplay") }
+    func search() async throws { try await call("POST","keypress/Search") }
+    func disconnect() { session.invalidateAndCancel() }
 
     func send(_ key: RemoteKey) async throws {
         guard let name = key.roku else { throw TVError.unsupported(key.title) }
@@ -37,6 +44,7 @@ final class RokuClient: TVClient {
 
     func sendText(_ text: String) async throws {
         for ch in text {
+            try Task.checkCancellation()
             try await call("POST", "keypress/Lit_\(String(ch).addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")")
         }
     }
