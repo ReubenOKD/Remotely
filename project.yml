@@ -18,8 +18,6 @@ targets:
       - App
       - Shared
       - Resources/lg_manifest.json
-      - path: Resources/vidaa_client.pem
-        optional: true
     dependencies:
       - target: RemoteWidget
         embed: true
@@ -56,8 +54,6 @@ targets:
       - Widget
       - Shared
       - Resources/lg_manifest.json
-      - path: Resources/vidaa_client.pem
-        optional: true
     info:
       path: Widget/Info.plist
       properties:
