@@ -47,8 +47,14 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             browsers.append(browser)
             browser.searchForServices(ofType:type,inDomain:"local.")
         }
+        async let sweep: [(String, TVBrand)] = Self.sweepSubnet()
         do { try await Task.sleep(nanoseconds:8_000_000_000) } catch {}
+        let hits = await sweep
         guard current == generation else { return }
+        for (ip, brand) in hits where !found.contains(where:{ $0.host == ip && $0.brand != .renderer }) {
+            found.removeAll { $0.host == ip }
+            found.append(TVDevice(name:"\(brand.title) (\(ip))",brand:brand,host:ip))
+        }
         if found.isEmpty && message == nil {
             message = "No supported TVs advertised on Wi-Fi. Check Local Network access or enter the TV’s IP address."
         }
@@ -123,6 +129,57 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             if info.contains("bravia") { return .sony }
             if info.contains("hisense") || info.contains("vidaa") { return .vidaa }
             return nil
+        }
+    }
+
+    /// Bonjour misses many TVs (Hisense VIDAA never advertises), so also knock on each
+    /// address of the local /24 for the TV control ports.
+    nonisolated static func sweepSubnet() async -> [(String, TVBrand)] {
+        guard let mine = LocalNetwork.ipv4() else { return [] }
+        let parts = mine.split(separator:".")
+        guard parts.count == 4 else { return [] }
+        let prefix = parts[0...2].joined(separator:".")
+        let ports: [(UInt16, TVBrand)] = [(36669,.vidaa),(8060,.roku),(55000,.panasonic),(8001,.samsung),(3001,.lg),(6466,.androidTV)]
+        var result = [(String, TVBrand)]()
+        let hosts = (1...254).map { "\(prefix).\($0)" }.filter { $0 != mine }
+        for chunk in stride(from:0,to:hosts.count,by:24) {
+            let slice = Array(hosts[chunk..<min(chunk+24,hosts.count)])
+            let hits = await withTaskGroup(of:(String,TVBrand)?.self) { group -> [(String,TVBrand)] in
+                for ip in slice { for (port,brand) in ports {
+                    group.addTask { await portOpen(ip,port) ? (ip,brand) : nil }
+                } }
+                var out = [(String,TVBrand)]()
+                for await item in group { if let item { out.append(item) } }
+                return out
+            }
+            result += hits
+        }
+        // One entry per address; VIDAA's port is the most specific.
+        var best = [String: TVBrand]()
+        for (ip, brand) in result where best[ip] == nil || brand == .vidaa { best[ip] = brand }
+        return best.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }
+    }
+
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock(); private var done = false
+        func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+    }
+    nonisolated static func portOpen(_ ip: String, _ port: UInt16, timeout: TimeInterval = 0.9) async -> Bool {
+        await withCheckedContinuation { cont in
+            let conn = NWConnection(host:NWEndpoint.Host(ip),port:NWEndpoint.Port(rawValue:port)!,using:.tcp)
+            let once = Once()
+            let finish: @Sendable (Bool) -> Void = { ok in
+                if once.first() { conn.cancel(); cont.resume(returning:ok) }
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true)
+                case .failed, .cancelled, .waiting: finish(false)
+                default: break
+                }
+            }
+            conn.start(queue:.global())
+            DispatchQueue.global().asyncAfter(deadline:.now()+timeout) { finish(false) }
         }
     }
 
