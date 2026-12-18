@@ -30,6 +30,7 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
     @Published private(set) var found = [TVDevice]()
     @Published private(set) var scanning = false
     @Published private(set) var message: String?
+    @Published private(set) var details = [String]()
     private var browsers = [NetServiceBrowser]()
     private var services = [NetService]()
     private var generation = UUID()
@@ -41,15 +42,17 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         scanning = true
         found = []
         message = nil
+        details = ["This iPhone: \(LocalNetwork.ipv4() ?? "no Wi-Fi address")"]
         for type in Self.types {
             let browser = NetServiceBrowser()
             browser.delegate = self
             browsers.append(browser)
             browser.searchForServices(ofType:type,inDomain:"local.")
         }
-        async let sweep: [(String, TVBrand)] = Self.sweepSubnet()
+        async let sweep: ([(String, TVBrand)], [String]) = Self.sweepSubnet()
         do { try await Task.sleep(nanoseconds:8_000_000_000) } catch {}
-        let hits = await sweep
+        let (hits, log) = await sweep
+        details += log.isEmpty ? ["No device on this /24 answered any TV port."] : log
         guard current == generation else { return }
         for (ip, brand) in hits where !found.contains(where:{ $0.host == ip && $0.brand != .renderer }) {
             found.removeAll { $0.host == ip }
@@ -78,6 +81,7 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         Task { @MainActor in
             guard browsers.contains(browser), services.count < 100 else { return }
             services.append(service)
+            details.append("Bonjour: \(service.type) \(service.name)")
             service.delegate = self
             service.resolve(withTimeout:4)
         }
@@ -134,30 +138,37 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
 
     /// Bonjour misses many TVs (Hisense VIDAA never advertises), so also knock on each
     /// address of the local /24 for the TV control ports.
-    nonisolated static func sweepSubnet() async -> [(String, TVBrand)] {
-        guard let mine = LocalNetwork.ipv4() else { return [] }
+    nonisolated static func sweepSubnet() async -> ([(String, TVBrand)], [String]) {
+        guard let mine = LocalNetwork.ipv4() else { return ([], []) }
         let parts = mine.split(separator:".")
-        guard parts.count == 4 else { return [] }
+        guard parts.count == 4 else { return ([], []) }
         let prefix = parts[0...2].joined(separator:".")
         let ports: [(UInt16, TVBrand)] = [(36669,.vidaa),(8060,.roku),(55000,.panasonic),(8001,.samsung),(3001,.lg),(6466,.androidTV)]
+        let extra: [UInt16] = [80,7000,8009,8008,38400,5555,9197,6467,8002,3000,1925,8080]
         var result = [(String, TVBrand)]()
+        var open = [String: [UInt16]]()
         let hosts = (1...254).map { "\(prefix).\($0)" }.filter { $0 != mine }
         for chunk in stride(from:0,to:hosts.count,by:24) {
             let slice = Array(hosts[chunk..<min(chunk+24,hosts.count)])
-            let hits = await withTaskGroup(of:(String,TVBrand)?.self) { group -> [(String,TVBrand)] in
-                for ip in slice { for (port,brand) in ports {
-                    group.addTask { await portOpen(ip,port) ? (ip,brand) : nil }
-                } }
-                var out = [(String,TVBrand)]()
+            let hits = await withTaskGroup(of:(String,UInt16,TVBrand?)?.self) { group -> [(String,UInt16,TVBrand?)] in
+                for ip in slice {
+                    for (port,brand) in ports { group.addTask { await portOpen(ip,port) ? (ip,port,brand) : nil } }
+                    for port in extra { group.addTask { await portOpen(ip,port) ? (ip,port,nil) : nil } }
+                }
+                var out = [(String,UInt16,TVBrand?)]()
                 for await item in group { if let item { out.append(item) } }
                 return out
             }
-            result += hits
+            for (ip, port, brand) in hits {
+                open[ip, default: []].append(port)
+                if let brand { result.append((ip, brand)) }
+            }
         }
         // One entry per address; VIDAA's port is the most specific.
         var best = [String: TVBrand]()
         for (ip, brand) in result where best[ip] == nil || brand == .vidaa { best[ip] = brand }
-        return best.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }
+        let log = open.keys.sorted().map { "\($0): ports " + open[$0]!.sorted().map(String.init).joined(separator:", ") }
+        return (best.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }, log)
     }
 
     private final class Once: @unchecked Sendable {

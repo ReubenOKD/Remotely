@@ -52,6 +52,13 @@ struct DevicesView: View {
                     if let note = scanner.message {
                         Text(note).foregroundStyle(.secondary).font(.footnote)
                     }
+                    if !scanner.scanning && !scanner.details.isEmpty {
+                        DisclosureGroup("Scan details") {
+                            ForEach(Array(scanner.details.enumerated()),id:\.offset) { _,line in
+                                Text(line).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                        }.font(.footnote)
+                    }
                 }
                 Section {
                     Button { draft = nil; manual = true } label: { Label("Add by IP address",systemImage:"plus.circle") }
