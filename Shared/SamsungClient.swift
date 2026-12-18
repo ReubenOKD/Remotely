@@ -6,8 +6,8 @@ final class SamsungClient: TVClient {
     let device: TVDevice
     var supportsPointer: Bool { true }
 
-    private let delegate = TrustAllDelegate()
-    private lazy var session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+    private lazy var session = TVSessionDelegate.session(device)
+    deinit { session.invalidateAndCancel() }
     private var task: URLSessionWebSocketTask?
     private var connectGate = Gate<Void>()
     private var appsGate: Gate<[TVApp]>?
@@ -22,8 +22,9 @@ final class SamsungClient: TVClient {
     func connect() async throws {
         closed = false
         let name = Data("Remotely".utf8).base64EncodedString()
-        var urlString = "wss://\(device.host):8002/api/v2/channels/samsung.remote.control?name=\(name)"
-        if let token { urlString += "&token=\(token)" }
+        let endpoint = device.port == 8001 ? "ws://\(device.host):8001" : "wss://\(device.host):8002"
+        var urlString = "\(endpoint)/api/v2/channels/samsung.remote.control?name=\(name)"
+        if let token, token.allSatisfy({$0.isNumber}) { urlString += "&token=\(token)" }
         guard let url = URL(string: urlString) else { throw TVError.unreachable(device.host) }
 
         connectGate = Gate<Void>()
@@ -45,6 +46,7 @@ final class SamsungClient: TVClient {
 
     func disconnect() {
         closed = true
+        appsGate?.fail(CancellationError())
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         connectGate.fail(TVError.unreachable(device.host))
@@ -73,7 +75,10 @@ final class SamsungClient: TVClient {
         case "ms.channel.connect":
             if let t = payload?["token"] as? String {
                 token = t
-                DeviceStore.saveToken(t, for: device)
+                guard DeviceStore.saveToken(t, for: device) else {
+                    connectGate.fail(TVError.badResponse("could not save pairing key"))
+                    return
+                }
             }
             connectGate.succeed(())
         case "ms.channel.unauthorized", "ms.channel.timeOut":
@@ -103,6 +108,13 @@ final class SamsungClient: TVClient {
         try await control(["Cmd": "Click", "DataOfCmd": key.samsung, "Option": "false", "TypeOfRemote": "SendRemoteKey"])
     }
 
+    private func special(_ name: String) async throws {
+        try await control(["Cmd":"Click","DataOfCmd":name,"Option":"false","TypeOfRemote":"SendRemoteKey"])
+    }
+    func backspace() async throws { try await special("KEY_BACKSPACE") }
+    func togglePlayback() async throws { try await special("KEY_PLAYPAUSE") }
+    func search() async throws { try await special("KEY_SEARCH") }
+
     func sendText(_ text: String) async throws {
         try await sendJSON(["method": "ms.channel.emit", "params": ["event": "custom.remote.textReceived", "to": "broadcast"]])
         try await control(["Cmd": Data(text.utf8).base64EncodedString(), "DataOfCmd": "base64", "TypeOfRemote": "SendInputString"])
@@ -122,7 +134,10 @@ final class SamsungClient: TVClient {
         appsGate = gate
         try await sendJSON(["method": "ms.channel.emit", "params": ["event": "ed.installedApp.get", "to": "host"]])
         // Not every Samsung model answers this; an empty list is fine.
-        return (try? await gate.wait(timeout: 4)) ?? []
+        if let found = try? await gate.wait(timeout:4), !found.isEmpty { return found }
+        return [TVApp(id:"111299001912",name:"YouTube"), .init(id:"11101200001",name:"Netflix"),
+                .init(id:"3201512006785",name:"Prime Video"), .init(id:"3201901017640",name:"Disney+"),
+                .init(id:"3201807016597",name:"Apple TV"), .init(id:"3201606009684",name:"Spotify")]
     }
 
     func launch(_ app: TVApp) async throws {

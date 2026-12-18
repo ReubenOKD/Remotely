@@ -1,375 +1,158 @@
 import SwiftUI
-import UIKit
-
-// MARK: - Touchpad
-
-struct TouchpadView: View {
-    @EnvironmentObject var tv: TVController
-    @State private var last: CGSize = .zero
-    @State private var accumulated: CGSize = .zero
-    @State private var lastSent = Date.distantPast
-    @State private var moved = false
-
-    var body: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 28, style: .continuous).fill(.quaternary)
-                VStack(spacing: 8) {
-                    Image(systemName: "hand.point.up.left.fill").font(.largeTitle)
-                    Text(tv.supportsPointer ? "Slide to move the cursor, tap to click"
-                                            : "Swipe to move, tap to select")
-                        .font(.footnote)
-                }
-                .foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in handleDrag(value) }
-                    .onEnded { value in
-                        if !moved { tv.click() }
-                        last = .zero
-                        accumulated = .zero
-                        moved = false
-                    }
-            )
-
-            HStack(spacing: 24) {
-                KeyButton(key: .back, symbol: "arrow.uturn.backward")
-                KeyButton(key: .home, symbol: "house.fill")
-                Rocker(up: .volumeUp, down: .volumeDown, title: "VOL", upSymbol: "plus", downSymbol: "minus")
-                KeyButton(key: .mute, symbol: "speaker.slash.fill")
-            }
-        }
-        .padding()
-    }
-
-    private func handleDrag(_ value: DragGesture.Value) {
-        let delta = CGSize(width: value.translation.width - last.width,
-                           height: value.translation.height - last.height)
-        last = value.translation
-        if abs(value.translation.width) + abs(value.translation.height) > 6 { moved = true }
-        guard moved else { return }
-
-        if tv.supportsPointer {
-            accumulated.width += delta.width
-            accumulated.height += delta.height
-            let now = Date()
-            guard now.timeIntervalSince(lastSent) > 0.03 else { return }
-            lastSent = now
-            let dx = Int((accumulated.width * 2).rounded())
-            let dy = Int((accumulated.height * 2).rounded())
-            accumulated = .zero
-            if dx != 0 || dy != 0 { tv.move(dx: dx, dy: dy) }
-        } else {
-            // No pointer on this TV: turn swipes into arrow presses every ~40pt.
-            accumulated.width += delta.width
-            accumulated.height += delta.height
-            let step: CGFloat = 40
-            while abs(accumulated.width) >= step {
-                tv.press(accumulated.width > 0 ? .right : .left)
-                accumulated.width -= accumulated.width > 0 ? step : -step
-            }
-            while abs(accumulated.height) >= step {
-                tv.press(accumulated.height > 0 ? .down : .up)
-                accumulated.height -= accumulated.height > 0 ? step : -step
-            }
-        }
-    }
-}
-
-// MARK: - Apps & channels
 
 struct AppsView: View {
     @EnvironmentObject var tv: TVController
-    @State private var mode = 0
-    @State private var query = ""
-    @State private var number = ""
-    @State private var custom = ""
-
-    private var isAndroid: Bool { tv.device?.brand == .androidTV }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Picker("", selection: $mode) {
-                Text("Apps").tag(0)
-                Text("Channels").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .padding([.horizontal, .top])
-
-            TextField("Search", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal)
-
-            List {
-                if mode == 0 { appsSection } else { channelsSection }
-            }
-            .listStyle(.plain)
-        }
+    @Binding var query: String
+    @ViewState private var mode = 0
+    @ViewState private var number = ""
+    @ViewState private var custom = ""
+    @ViewState private var favourites = Set<String>()
+    private var savedKey: String { "favourites-" + (tv.device?.id ?? "") }
+    private func score(_ id: String) -> Int { favourites.contains(id) ? 0 : 1 }
+    private func toggle(_ id: String) {
+        if favourites.contains(id) { favourites.remove(id) } else { favourites.insert(id) }
+        DeviceStore.defaults.set(Array(favourites),forKey:savedKey)
     }
-
-    @ViewBuilder private var appsSection: some View {
-        if isAndroid {
+    var body: some View {
+        ScrollView {
+            VStack(spacing:14) {
+                Picker("Show",selection:$mode) {
+                    Text("Apps").tag(0)
+                    Text("Channels").tag(1)
+                }.pickerStyle(.segmented)
+                HStack {
+                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search",text:$query).autocorrectionDisabled()
+                    if !query.isEmpty { Button { query = "" } label:{ Image(systemName:"xmark.circle.fill") } }
+                    Button { tv.refresh() } label:{ Image(systemName:"arrow.clockwise") }.accessibilityLabel("Refresh")
+                }.padding(.horizontal,12).frame(height:44).background(Color(white:0.13),in:RoundedRectangle(cornerRadius:13))
+                if tv.loading { ProgressView() }
+                if mode == 0 { apps } else { channels }
+            }.padding(16).frame(maxWidth:720).frame(maxWidth:.infinity)
+        }.scrollDismissesKeyboard(.interactively)
+        .onAppear { favourites = Set(DeviceStore.defaults.stringArray(forKey:savedKey) ?? []) }
+        .refreshable { tv.refresh() }
+    }
+    @ViewBuilder private var apps: some View {
+        let items = tv.apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+            .sorted { score($0.id) < score($1.id) }
+        if items.isEmpty && !tv.loading {
+            Text(tv.listError ?? (query.isEmpty ? "No app list available for this TV. Open Home on the remote to browse your TV’s apps." : "No matching apps."))
+                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.vertical,25)
+        }
+        LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+            ForEach(items) { item in
+                AppTile(app:item,favourite:favourites.contains(item.id),launch:{ tv.launch(item) },toggle:{ toggle(item.id) })
+            }
+        }
+        if let brand = tv.device?.brand, [.androidTV,.fireTV].contains(brand) {
+            Text("Suggested apps must be installed on the TV.").font(.footnote).foregroundStyle(.secondary)
             HStack {
-                TextField("Package name or link", text: $custom)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+                TextField(brand == .fireTV ? "App package" : "Package name or link",text:$custom)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
                 Button("Open") {
-                    let id = custom.contains("://") ? custom : "market://launch?id=\(custom)"
-                    tv.launch(TVApp(id: id, name: custom))
-                }
-                .disabled(custom.isEmpty)
+                    let path = custom.trimmingCharacters(in:.whitespaces)
+                    let id = brand == .androidTV && !path.contains("://") ? "market://launch?id=\(path)" : path
+                    tv.launch(TVApp(id:id,name:path))
+                }.disabled(custom.isEmpty)
             }
-        }
-        let list = tv.apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
-        if list.isEmpty {
-            Text(tv.state == .connected ? "No apps found on this TV." : "Connect to a TV to see its apps.")
-                .foregroundStyle(.secondary)
-        }
-        ForEach(list) { app in
-            Button { tv.launch(app) } label: {
-                HStack {
-                    Image(systemName: "app.fill").foregroundStyle(.tint)
-                    Text(app.name)
-                    Spacer()
-                }
-            }
-            .buttonStyle(.plain)
         }
     }
-
-    @ViewBuilder private var channelsSection: some View {
-        HStack {
-            TextField("Channel number", text: $number).keyboardType(.numberPad)
-            Button("Go") { tv.enterNumber(number); number = "" }.disabled(number.isEmpty)
-        }
-        let list = tv.channels.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.number.contains(query) }
-        if list.isEmpty {
-            Text("This TV didn't share a channel list. Type a number above, or use the channel buttons.")
-                .font(.footnote).foregroundStyle(.secondary)
-        }
-        ForEach(list) { ch in
-            Button { tv.tune(ch) } label: {
-                HStack {
-                    Text(ch.number).monospacedDigit().foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
-                    Text(ch.name)
-                    Spacer()
-                }
+    @ViewBuilder private var channels: some View {
+        let items = tv.channels.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.number.contains(query) }
+            .sorted { score("ch-" + $0.id) < score("ch-" + $1.id) }
+        if tv.device?.brand.supports(.n1) == true {
+            HStack {
+                TextField("Channel number",text:$number).keyboardType(.numberPad).textFieldStyle(.roundedBorder)
+                    .onChange(of:number) { _,v in number = String(v.filter { $0.isASCII && $0.isNumber }.prefix(6)) }
+                Button("Tune") { tv.enterNumber(number); number = "" }.disabled(number.isEmpty)
             }
-            .buttonStyle(.plain)
+        }
+        if items.isEmpty && !tv.loading { Text("No matching TV channels.").foregroundStyle(.secondary) }
+        ForEach(items) { channel in
+            let key = "ch-" + channel.id
+            HStack {
+                Button { tv.tune(channel) } label: {
+                    HStack { Text(channel.number).monospacedDigit().foregroundStyle(.secondary); Text(channel.name); Spacer() }
+                }.buttonStyle(.plain)
+                Button { toggle(key) } label:{ Image(systemName:favourites.contains(key) ? "star.fill" : "star").frame(width:40,height:44) }
+                    .accessibilityLabel("Toggle favourite channel")
+            }
         }
     }
 }
 
-// MARK: - TV list, scanning, manual add
-
-struct DevicesView: View {
-    @EnvironmentObject var store: DeviceStore
+struct TypingView: View {
     @EnvironmentObject var tv: TVController
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var scanner = TVScanner()
-    @State private var showManual = false
-    @State private var pairing: TVDevice?
-
+    @ViewState private var text = ""
+    @FocusState private var focused: Bool
     var body: some View {
         NavigationStack {
-            List {
-                Section("My TVs") {
-                    if store.devices.isEmpty { Text("None yet").foregroundStyle(.secondary) }
-                    ForEach(store.devices) { d in
-                        Button {
-                            store.selectedID = d.id
-                            dismiss()
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(d.name)
-                                    Text("\(d.brand.title) · \(d.host)").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if d.id == store.selected?.id { Image(systemName: "checkmark").foregroundStyle(.tint) }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .swipeActions {
-                            Button("Delete", role: .destructive) { store.remove(d) }
-                            if d.brand == .androidTV {
-                                Button("Pair") { pairing = d }.tint(.blue)
-                            }
-                        }
+            VStack(spacing:16) {
+                Text("Select a text field on the TV first.").font(.subheadline).foregroundStyle(.secondary)
+                TextField("Type or paste here",text:$text).focused($focused).autocorrectionDisabled()
+                    .textInputAutocapitalization(.never).textFieldStyle(.roundedBorder)
+                    .onSubmit(send)
+                HStack {
+                    if tv.device?.brand != .fireTV {
+                        Button("Delete on TV") { tv.backspace() }.disabled(!text.isEmpty)
                     }
+                    Spacer()
+                    Button("Send",action:send).buttonStyle(.borderedProminent).disabled(text.isEmpty)
+                    Button("Enter") { if !text.isEmpty { send() }; tv.press(.ok) }.buttonStyle(.bordered)
                 }
-
-                Section("Find TVs") {
-                    Button {
-                        Task { await scanner.scan() }
-                    } label: {
-                        HStack {
-                            Label(scanner.scanning ? "Scanning…" : "Scan my Wi-Fi", systemImage: "wifi")
-                            Spacer()
-                            if scanner.scanning { ProgressView(value: scanner.progress).frame(width: 60) }
-                        }
-                    }
-                    .disabled(scanner.scanning)
-
-                    ForEach(scanner.found.filter { f in !store.devices.contains { $0.id == f.id } }) { d in
-                        Button { add(d) } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(d.name)
-                                    Text("\(d.brand.title) · \(d.host)").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "plus.circle.fill").foregroundStyle(.tint)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if let m = scanner.message { Text(m).font(.footnote).foregroundStyle(.secondary) }
-                }
-
-                Section {
-                    Button("Add by IP address") { showManual = true }
-                } footer: {
-                    Text("Samsung and LG TVs show a pairing prompt on the first connect: press Allow / OK with your TV remote. Android TV shows a code to type in.")
-                }
-            }
-            .navigationTitle("TVs")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .sheet(isPresented: $showManual) { ManualAddView { add($0) } }
-            .sheet(item: $pairing) { d in AndroidPairingView(device: d) }
-            .task { if store.devices.isEmpty { await scanner.scan() } }
-        }
-    }
-
-    private func add(_ device: TVDevice) {
-        store.upsert(device)
-        store.selectedID = device.id
-        switch device.brand {
-        case .androidTV:
-            let saved = DeviceStore.loadDevices().first { $0.id == device.id } ?? device
-            if saved.token == nil { pairing = saved } else { dismiss() }
-        case .samsung, .lg:
-            tv.toast = "Accept the pairing prompt on your TV."
-            dismiss()
-        case .roku:
-            dismiss()
-        }
-    }
-}
-
-struct ManualAddView: View {
-    let onAdd: (TVDevice) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var brand: TVBrand = .samsung
-    @State private var name = ""
-    @State private var host = ""
-    @State private var mac = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Picker("Brand", selection: $brand) {
-                    ForEach(TVBrand.allCases) { Text($0.title).tag($0) }
-                }
-                TextField("Name (optional)", text: $name)
-                TextField("IP address, e.g. 192.168.1.50", text: $host)
-                    .keyboardType(.numbersAndPunctuation)
-                    .autocorrectionDisabled()
-                TextField("Wi-Fi MAC address (optional, for power on)", text: $mac)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-            }
-            .navigationTitle("Add TV")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
-                        let ip = host.trimmingCharacters(in: .whitespaces)
-                        let tvName = name.isEmpty ? "\(brand.title) (\(ip))" : name
-                        let m = mac.trimmingCharacters(in: .whitespaces)
-                        dismiss()
-                        onAdd(TVDevice(name: tvName, brand: brand, host: ip, mac: m.isEmpty ? nil : m))
-                    }
-                    .disabled(host.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Android TV pairing
-
-struct AndroidPairingView: View {
-    let device: TVDevice
-    @EnvironmentObject var store: DeviceStore
-    @EnvironmentObject var tv: TVController
-    @Environment(\.dismiss) private var dismiss
-
-    enum Stage: Equatable { case starting, waitingForCode, finishing, failed(String) }
-    @State private var stage: Stage = .starting
-    @State private var code = ""
-    @State private var pairing: AndroidTVPairing?
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 20) {
-                Image(systemName: "tv.and.hifispeaker.fill").font(.system(size: 56)).foregroundStyle(.tint)
-                switch stage {
-                case .starting:
-                    ProgressView("Contacting \(device.name)…")
-                case .waitingForCode, .finishing:
-                    Text("Type the 6-character code now showing on your TV.")
-                        .multilineTextAlignment(.center)
-                    TextField("Code", text: $code)
-                        .font(.system(.title, design: .monospaced))
-                        .multilineTextAlignment(.center)
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 40)
-                    Button("Pair") { Task { await finish() } }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(code.count != 6 || stage == .finishing)
-                case .failed(let message):
-                    Text(message).multilineTextAlignment(.center)
-                    Button("Try again") { Task { await start() } }.buttonStyle(.bordered)
-                }
+                if let message = tv.toast { Text(message).font(.caption).foregroundStyle(.secondary) }
                 Spacer()
+            }.padding().navigationTitle("Keyboard").navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Done") { dismiss() } }
+        }.onAppear { focused = true }
+    }
+    private func send() {
+        guard !text.isEmpty, tv.state == .connected else { return }
+        tv.type(text)
+        text = ""
+    }
+}
+
+struct MoreControls: View {
+    @EnvironmentObject var tv: TVController
+    @Environment(\.dismiss) private var dismiss
+    var numbers: Bool
+    private let digits: [RemoteKey] = [.n1,.n2,.n3,.n4,.n5,.n6,.n7,.n8,.n9,.exit,.n0,.info]
+    private let options: [RemoteKey] = [.input,.guide,.menu,.channelDown,.mute,.channelUp,.play,.pause,.ok]
+    private let colours: [RemoteKey] = [.red,.green,.yellow,.blue]
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing:22) {
+                    if numbers { grid(digits); grid(options) } else { grid(options); grid(digits) }
+                    if tv.device?.brand.supports(.red) == true {
+                        HStack(spacing:12) {
+                            ForEach(colours) { key in
+                                Button { tv.press(key) } label:{
+                                    Capsule().fill(colour(key)).frame(height:14).padding(10).frame(minHeight:44)
+                                }.accessibilityLabel(key.title)
+                            }
+                        }
+                    }
+                    if let message = tv.toast { Text(message).font(.caption) }
+                }.frame(maxWidth:440).padding(18)
+            }.navigationTitle(numbers ? "Keypad" : "More controls").navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+    private func colour(_ key: RemoteKey) -> Color {
+        switch key { case .red:return .red;case .green:return .green;case .yellow:return .yellow;default:return .blue }
+    }
+    private func grid(_ keys: [RemoteKey]) -> some View {
+        LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:10) {
+            ForEach(keys) { key in
+                let text = key.digit.map(String.init) ?? (key == .channelDown ? "CH −" : key == .channelUp ? "CH +" : key.title)
+                Button { tv.press(key) } label: {
+                    Text(text).font(.headline).frame(maxWidth:.infinity,minHeight:54).background(Palette.panel,in:RoundedRectangle(cornerRadius:14))
+                }.buttonStyle(.plain).disabled(tv.device?.brand.supports(key) == false).accessibilityLabel(key.title)
             }
-            .padding()
-            .navigationTitle("Pair TV")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pairing?.cancel(); dismiss() } } }
-            .task { await start() }
-        }
-    }
-
-    private func start() async {
-        stage = .starting
-        code = ""
-        let p = AndroidTVPairing(host: device.host)
-        pairing = p
-        do {
-            try await p.start()
-            stage = .waitingForCode
-        } catch {
-            stage = .failed(error.localizedDescription)
-        }
-    }
-
-    private func finish() async {
-        guard let pairing else { return }
-        stage = .finishing
-        do {
-            try await pairing.finish(code: code)
-            DeviceStore.saveToken("paired", for: device)
-            store.reload()
-            dismiss()
-            await tv.use(store.selected)
-        } catch {
-            stage = .failed(error.localizedDescription)
         }
     }
 }

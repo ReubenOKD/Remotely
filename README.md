@@ -1,43 +1,42 @@
-# Remotely
+# Remotely 2.0
 
-An original universal TV remote for iPhone (SwiftUI, iOS 17+). Controls **Samsung (Tizen, 2016+), LG webOS, Roku and Android / Google TV** over your Wi-Fi.
+A local Wi-Fi remote for iPhone and iPad running iOS 17 or later. No subscriptions, advertising or usage limits. Each TV supports a different set of commands.
 
-## What's in it
+## Connect a TV
 
-- D-pad, OK, back, home, menu, volume and channel rockers with press-and-hold repeat, media keys, number pad, colour keys, input and guide
-- Touchpad: moves a real cursor on Samsung and LG, turns swipes into arrow keys on Roku and Android TV
-- Keyboard: type on the phone, it appears in the TV's search box
-- App launcher (Samsung, LG, Roku list the installed apps; Android TV has common apps plus "open any package or link")
-- Channel list and tune (Roku TVs and LG), number entry everywhere
-- Cast photos and videos to Samsung, LG and some Android TVs (DLNA)
-- Siri Shortcuts ("Mute the TV with Remotely") and an interactive Home Screen widget
-- Wake-on-LAN power on (add the TV's Wi-Fi MAC address; Samsung and Roku fill it in automatically when found by scan)
-- TV discovery by scanning your Wi-Fi, plus add-by-IP
+1. Turn the TV on. Put the phone and TV on the same home network and allow Local Network access.
+2. Tap **Connect**. Remotely looks for advertised Bonjour services. If the TV does not advertise a recognised service, tap **Add by IP address**. Use the private IPv4 address shown in the TV network settings.
+3. Choose the operating system on the TV. A Hisense, Sony or Philips running Google TV can use **Android / Google TV**.
+4. Approve the prompt or enter the code from the TV. To change devices, tap the name or display icon at the top. To pair again or forget a TV, open its ellipsis menu.
 
-## Build it
+| System | Connection and limitations |
+| --- | --- |
+| Roku TV and players | Roku ECP. Enable Control by mobile apps. Players may lack TV power, audio or tuner controls. |
+| LG webOS | Approve on the TV. Uses SSAP and the pointer socket. Enable LG Connect Apps where available. |
+| Samsung Tizen | Approve the remote. Secure WebSocket by default. Choose the unencrypted legacy option only for compatible older models on trusted Wi-Fi. |
+| Android TV and Google TV | Remote Service v2. Use the six-character code. Version 2 creates a new identity in Keychain, so pair again after updating from 1.0. |
+| Fire TV | Four-digit PIN, native Fire TV service, app launching and keyboard on supported firmware. HDMI-CEC affects power. Volume on the physical remote can depend on infrared hardware. |
+| Vizio SmartCast | Four-digit PIN. Select the older firmware option if the TV uses port 9000. ASCII keyboard and selected app shortcuts. |
+| Sony BRAVIA | Enable IP control and set a pre-shared key on the TV. The app reads available IRCC keys from the display. |
+| Philips jointSPACE | HTTP versions 1, 5 and 6 on compatible sets. Use Android TV for models with a paired Android remote service. |
+| Hisense VIDAA | Legacy plain MQTT for older TVs without a PIN. For newer PIN-based VIDAA firmware, use an existing Home Assistant VIDAA remote entity. DLNA alone provides media controls on compatible TVs. |
+| DLNA | Playback and optional RenderingControl volume. No menu navigation. |
+| Home Assistant | Requires an existing remote entity accepting VIDAA key names. Use a dedicated access token and trusted HTTPS when available. HTTP transmits the token in clear text. |
 
-**Option A: GitHub (no Xcode needed)**
-1. Create a new GitHub repo and push this folder to it.
-2. Open the Actions tab, run "Build unsigned IPA" (it also runs on every push).
-3. Download the `Remotely-ipa` artifact and install `Remotely.ipa` with Sideloadly or AltStore.
-4. The widget and Shortcuts need the App Group `group.com.reuben.remotely`. If your sideloader can't keep app groups, the app still works but the widget will say "Add a TV".
+## Using the remote
 
-**Option B: Xcode**
-1. `brew install xcodegen`, then `xcodegen generate` in this folder.
-2. Open `Remotely.xcodeproj`, set your Team under Signing for both targets, change the bundle IDs and the App Group ID (in `project.yml` and `Shared/Store.swift`) to ones you own, and run.
+- Hold the arrows or volume buttons to repeat. The asterisk opens the TV menu. The icons below the volume row open the touchpad, numbers, casting and extra controls.
+- Select a text field on the TV before using the keyboard. Edit on the phone, then tap **Send** or **Enter**. Some TV apps ignore text input.
+- Open **Apps** to search apps and channels. Tap the star to pin favourites per TV. Suggested shortcuts may require an installed app. Some TVs do not expose an app or channel list.
+- **Cast** sends a selected photo or video to a DLNA receiver. Keep the app open. The TV must support the media format. This is file playback, not screen mirroring.
+- **Settings** offers system-specific setup. The sliders button controls haptics, touchpad speed and screen wake.
+- To wake a compatible TV, enable network standby and enter its MAC address. Wake-on-LAN delivery depends on the TV, router and iOS networking permissions.
+- If a TV is replaced or its pinned certificate changes, forget it and pair again. Legacy HTTP, WebSocket and plain MQTT connections should only be used on trusted home networks.
 
-## First connection
+## Build and test
 
-- **Samsung / LG:** a prompt appears on the TV. Press Allow / OK with the TV remote. The token is saved.
-- **Android / Google TV:** the app shows a pairing screen; type the 6-character code from the TV.
-- **Roku:** nothing. If it doesn't respond, turn on Settings > System > Advanced system settings > External control > Network access = Permissive.
-- Allow Local Network access when iOS asks.
+GitHub Actions builds an unsigned IPA on push or with **Run workflow**. Download the Remotely-ipa artifact, unzip it and sign the IPA with your own signing tool. The interactive widget requires a provisioning profile that preserves the shared app group. The main remote works with local app storage if that entitlement is unavailable.
 
-## Known limits
+For Xcode, install XcodeGen, run `xcodegen generate` and open the generated project. Set your signing team for the app and widget. If changing the bundle IDs or app group, update both targets and DeviceStore.
 
-- Written from the public protocol documentation of each brand; **not yet tested against real TVs**. Expect a few fixes on first run.
-- Fire TV isn't supported (it uses a different protocol).
-- Android TV can't list installed apps over its remote protocol, so the app list is a built-in set plus custom links.
-- Roku doesn't accept DLNA casts.
-- Samsung app list and Roku channel list only work on models that expose them.
-- Bundled Android TV pairing certificate: `Resources/atv_identity.p12` (password `remotely`) is shared by every build of this app. Regenerate it with openssl if you share the app with others.
+Run `bash Tests/verify.sh` on macOS with Xcode. It checks TV requests and replies using offline fixtures, Android identity creation, input validation, MQTT framing, media ranges and command ordering. Real hardware is still required to verify pairing, discovery, standby and app-specific behaviour. Do not assume universal firmware support.

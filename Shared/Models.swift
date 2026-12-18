@@ -1,29 +1,5 @@
 import Foundation
 
-enum TVBrand: String, Codable, CaseIterable, Identifiable {
-    case samsung, lg, roku, androidTV
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .samsung: return "Samsung"
-        case .lg: return "LG webOS"
-        case .roku: return "Roku"
-        case .androidTV: return "Android / Google TV"
-        }
-    }
-}
-
-struct TVDevice: Codable, Identifiable, Hashable {
-    var name: String
-    var brand: TVBrand
-    var host: String
-    /// Samsung token or LG client-key, saved after the first pairing.
-    var token: String? = nil
-    /// Wi-Fi MAC address, used for Wake-on-LAN power on.
-    var mac: String? = nil
-    var id: String { "\(brand.rawValue)-\(host)" }
-}
-
 struct TVApp: Identifiable, Hashable {
     let id: String
     let name: String
