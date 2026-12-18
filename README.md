@@ -19,7 +19,7 @@ A local Wi-Fi remote for iPhone and iPad running iOS 17 or later. No subscriptio
 | Vizio SmartCast | Four-digit PIN. Select the older firmware option if the TV uses port 9000. ASCII keyboard and selected app shortcuts. |
 | Sony BRAVIA | Enable IP control and set a pre-shared key on the TV. The app reads available IRCC keys from the display. |
 | Philips jointSPACE | HTTP versions 1, 5 and 6 on compatible sets. Use Android TV for models with a paired Android remote service. |
-| Hisense VIDAA | Legacy plain MQTT for older TVs without a PIN. For newer PIN-based VIDAA firmware, use an existing Home Assistant VIDAA remote entity. DLNA alone provides media controls on compatible TVs. |
+| Hisense VIDAA | Found through its AirPlay advert (integrator=Hisense) or port 36669. Newer firmware (transport protocol 3290+, e.g. U6K) pairs with the 4-digit code on the TV over MQTT/TLS and requires the VIDAA app's client certificate: tap **Import certificate** when pairing and pick `vidaa_client.pem` and `vidaa_client.key` (from the vidaa-control package), or set the `VIDAA_CLIENT_PEM` Actions secret. The certificate is never committed. Older TVs use plain MQTT without a code. |
 | DLNA | Playback and optional RenderingControl volume. No menu navigation. |
 | Home Assistant | Requires an existing remote entity accepting VIDAA key names. Use a dedicated access token and trusted HTTPS when available. HTTP transmits the token in clear text. |
 

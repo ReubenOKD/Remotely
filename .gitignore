@@ -4,3 +4,6 @@ build/
 Payload/
 *.ipa
 xcuserdata/
+Resources/vidaa_client.pem
+*.key
+*.p12
