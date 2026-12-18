@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DevicesView: View {
     @EnvironmentObject var store: DeviceStore
@@ -207,6 +208,7 @@ struct PairView: View {
     @ViewState private var failure: String?
     @ViewState private var generation = 0
     @ViewState private var ended = false
+    @ViewState private var importing = false
     @FocusState private var focused: Bool
     private var android: Bool { device.brand == .androidTV }
     var body: some View {
@@ -216,6 +218,9 @@ struct PairView: View {
                 Text(device.name).font(.title2.bold())
                 if let failure {
                     Text(failure)
+                    if device.brand == .vidaa && !VidaaIdentity.installed {
+                        Button("Import certificate") { importing = true }.buttonStyle(.borderedProminent)
+                    }
                     Button("Get another code") { generation += 1 }
                 } else if working {
                     ProgressView("Waiting for the TV…")
@@ -236,6 +241,9 @@ struct PairView: View {
                 .toolbar { Button("Cancel") { ended = true; pairing?.cancel(); dismiss() } }
                 .task(id:generation) { await start() }
                 .onDisappear { ended = true; pairing?.cancel() }
+                .fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true) { result in
+                    importCertificate(result)
+                }
         }
     }
     private func start() async {
@@ -248,6 +256,18 @@ struct PairView: View {
         pairing = client
         do { try await client.start(); working = false; focused = true }
         catch { failure = error.localizedDescription }
+    }
+    /// VIDAA client certificate: one combined PEM, or the .pem and .key files together.
+    private func importCertificate(_ result: Result<[URL], Error>) {
+        do {
+            let text = try result.get().map { url -> String in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try String(contentsOf:url,encoding:.utf8)
+            }.joined(separator:"\n")
+            try VidaaIdentity.install(pem:text)
+            generation += 1
+        } catch { failure = error.localizedDescription }
     }
     private func submit() async {
         guard !working, let pairing else { return }

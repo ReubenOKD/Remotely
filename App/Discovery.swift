@@ -92,12 +92,21 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
             let ips = (sender.addresses ?? []).compactMap(Self.address)
             guard let ip = ips.first(where:LocalAddress.valid) else { return }
             let txt = sender.txtRecordData().map(NetService.dictionary(fromTXTRecord:)) ?? [:]
-            let name = txt["fn"].flatMap { String(data:$0,encoding:.utf8) } ?? sender.name
-            let info = ([name] + ["md","model","manufacturer","am"].compactMap { k in
-                txt[k].flatMap { String(data:$0,encoding:.utf8) }
-            }).joined(separator:" ").lowercased()
-            guard let brand = Self.brand(sender.type,info:info) else { return }
+            let field = { (k: String) in txt[k].flatMap { String(data:$0,encoding:.utf8) } }
+            var name = field("fn") ?? sender.name
+            // Hisense VIDAA advertises only AirPlay, with manufacturer blank and
+            // integrator=Hisense (e.g. "networksetting", model 55U6KA).
+            let info = ([name] + ["md","model","manufacturer","am","integrator"].compactMap(field))
+                .joined(separator:" ").lowercased()
+            if name.lowercased() == "networksetting", let model = field("model") {
+                name = [field("integrator") ?? "", model].filter { !$0.isEmpty }.joined(separator:" ")
+            }
+            let type = sender.type.lowercased()
             let current = generation
+            var detected = Self.brand(sender.type,info:info)
+            if detected == nil || type == "_airplay._tcp." || type == "_googlecast._tcp.",
+               await Self.portOpen(ip,36669,timeout:2.5) { detected = .vidaa }
+            guard let brand = detected, generation == current else { return }
             var d = TVDevice(name:name,brand:brand,host:ip)
             if brand == .roku { d = await Self.probeRoku(ip) ?? d }
             if brand == .samsung { d = await Self.probeSamsung(ip) ?? d }
@@ -143,30 +152,45 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         let parts = mine.split(separator:".")
         guard parts.count == 4 else { return ([], []) }
         let prefix = parts[0...2].joined(separator:".")
-        let ports: [(UInt16, TVBrand)] = [(36669,.vidaa),(8060,.roku),(55000,.panasonic),(8001,.samsung),(3001,.lg),(6466,.androidTV)]
-        let extra: [UInt16] = [80,7000,8009,8008,38400,5555,9197,6467,8002,3000,1925,8080]
+        let ports: [(UInt16, TVBrand)] = [(36669,.vidaa),(38400,.vidaa),(8060,.roku),(55000,.panasonic),(8001,.samsung),(3001,.lg),(6466,.androidTV)]
+        let extra: [UInt16] = [80,7000,8009,8008,5555,9197,6467,8002,3000,1925,8080]
         var result = [(String, TVBrand)]()
         var open = [String: [UInt16]]()
         let hosts = (1...254).map { "\(prefix).\($0)" }.filter { $0 != mine }
-        for chunk in stride(from:0,to:hosts.count,by:24) {
-            let slice = Array(hosts[chunk..<min(chunk+24,hosts.count)])
-            let hits = await withTaskGroup(of:(String,UInt16,TVBrand?)?.self) { group -> [(String,UInt16,TVBrand?)] in
+        // Pass 1: TV control ports only, 32 hosts at a time (about 220 sockets), so the
+        // phone is not flooding ARP and slow-waking TVs still get time to answer.
+        for chunk in stride(from:0,to:hosts.count,by:32) {
+            let slice = Array(hosts[chunk..<min(chunk+32,hosts.count)])
+            let hits = await withTaskGroup(of:(String,UInt16,TVBrand)?.self) { group -> [(String,UInt16,TVBrand)] in
                 for ip in slice {
                     for (port,brand) in ports { group.addTask { await portOpen(ip,port) ? (ip,port,brand) : nil } }
-                    for port in extra { group.addTask { await portOpen(ip,port) ? (ip,port,nil) : nil } }
                 }
-                var out = [(String,UInt16,TVBrand?)]()
+                var out = [(String,UInt16,TVBrand)]()
                 for await item in group { if let item { out.append(item) } }
                 return out
             }
             for (ip, port, brand) in hits {
                 open[ip, default: []].append(port)
-                if let brand { result.append((ip, brand)) }
+                result.append((ip, brand))
             }
         }
+        // Pass 2: the other ports, only on addresses that answered, for the scan details.
+        let live = Array(open.keys)
+        let more = await withTaskGroup(of:(String,UInt16)?.self) { group -> [(String,UInt16)] in
+            for ip in live { for port in extra { group.addTask { await portOpen(ip,port) ? (ip,port) : nil } } }
+            var out = [(String,UInt16)]()
+            for await item in group { if let item { out.append(item) } }
+            return out
+        }
+        for (ip, port) in more { open[ip, default: []].append(port) }
         // One entry per address; VIDAA's port is the most specific.
         var best = [String: TVBrand]()
         for (ip, brand) in result where best[ip] == nil || brand == .vidaa { best[ip] = brand }
+        // 38400 alone is weak evidence (other DLNA servers use it); keep VIDAA only with 36669 too.
+        for (ip, brand) in best where brand == .vidaa && open[ip]?.contains(36669) != true
+            && ports.contains(where:{ $0.1 != .vidaa && open[ip]?.contains($0.0) == true }) {
+            best[ip] = result.first { $0.0 == ip && $0.1 != .vidaa }?.1
+        }
         let log = open.keys.sorted().map { "\($0): ports " + open[$0]!.sorted().map(String.init).joined(separator:", ") }
         return (best.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }, log)
     }
@@ -175,17 +199,26 @@ final class TVScanner: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
         private let lock = NSLock(); private var done = false
         func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
     }
-    nonisolated static func portOpen(_ ip: String, _ port: UInt16, timeout: TimeInterval = 0.9) async -> Bool {
-        await withCheckedContinuation { cont in
-            let conn = NWConnection(host:NWEndpoint.Host(ip),port:NWEndpoint.Port(rawValue:port)!,using:.tcp)
+    /// True when a TCP connect to ip:port succeeds within `timeout`. `.waiting` is not final:
+    /// NWConnection reports it while ARP/route resolution is still under way, so only a
+    /// refused connection ends the probe early. The timer guarantees it never hangs.
+    nonisolated static func portOpen(_ ip: String, _ port: UInt16, timeout: TimeInterval = 2.0) async -> Bool {
+        guard let nwPort = NWEndpoint.Port(rawValue:port) else { return false }
+        return await withCheckedContinuation { cont in
+            let tcp = NWProtocolTCP.Options()
+            tcp.connectionTimeout = max(1, Int(timeout.rounded(.up)))
+            let params = NWParameters(tls:nil,tcp:tcp)
+            let conn = NWConnection(host:NWEndpoint.Host(ip),port:nwPort,using:params)
             let once = Once()
             let finish: @Sendable (Bool) -> Void = { ok in
-                if once.first() { conn.cancel(); cont.resume(returning:ok) }
+                if once.first() { conn.stateUpdateHandler = nil; conn.cancel(); cont.resume(returning:ok) }
             }
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready: finish(true)
-                case .failed, .cancelled, .waiting: finish(false)
+                case .failed, .cancelled: finish(false)
+                case .waiting(let error):
+                    if case .posix(let code) = error, code == .ECONNREFUSED { finish(false) }
                 default: break
                 }
             }
