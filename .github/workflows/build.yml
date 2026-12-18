@@ -22,6 +22,8 @@ jobs:
         run: |
           if [ -n "$VIDAA_CLIENT_PEM" ]; then
             printf '%s\n' "$VIDAA_CLIENT_PEM" > Resources/vidaa_client.pem
+            # Add it to both targets only when present (a missing file breaks xcodebuild).
+            perl -0pi -e 's|(      - Resources/lg_manifest.json\n)|$1      - Resources/vidaa_client.pem\n|g' project.yml
             echo "VIDAA certificate added from secret"
           else
             echo "No VIDAA_CLIENT_PEM secret: the app will offer Import certificate"
